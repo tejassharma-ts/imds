@@ -1,122 +1,143 @@
-#include <cstdint>
-#include <cstdio>
-#include <iostream>
-#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <assert.h>
+#include <errno.h>
+#include <netinet/ip.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <sys/socket.h>
 #include <unistd.h>
-
-#define PORT 1234
-#define MAX_MESSSAGE 1024
-#define HEADER_SIZE 4
+#include <vector>
 
 static void msg(const char *msg) { fprintf(stderr, "%s\n", msg); }
 
-void die(const char *func) {
-    fprintf(stderr, "%s\n", func);
-    exit(1);
+static void die(const char *msg) {
+    int err = errno;
+    fprintf(stderr, "[%d] %s\n", err, msg);
+    abort();
 }
 
-int write_full(int connfd, char *buf, size_t n) {
-    while (n) {
-        ssize_t rv = write(connfd, buf, n);
-        if (rv < 0 || rv == EOF) {
-            return -1;
+static int32_t read_full(int fd, char *buf, size_t n) {
+    while (n > 0) {
+        ssize_t rv = read(fd, buf, n);
+        if (rv <= 0) {
+            return -1; // error, or unexpected EOF
         }
-        n = n - (size_t)rv;
+        assert((size_t)rv <= n);
+        n -= (size_t)rv;
         buf += rv;
     }
     return 0;
 }
 
-int read_full(int connfd, char *buf, size_t n) {
-    while (n) {
-        ssize_t rv = read(connfd, buf, n);
-        if (rv < 0 || rv == EOF) {
-            return -1;
+static int32_t write_all(int fd, const char *buf, size_t n) {
+    while (n > 0) {
+        ssize_t rv = write(fd, buf, n);
+        if (rv <= 0) {
+            return -1; // error
         }
-        n = n - (size_t)rv;
+        assert((size_t)rv <= n);
+        n -= (size_t)rv;
         buf += rv;
     }
     return 0;
 }
 
-int32_t query(int fd, const char *message) {
-    char buf[HEADER_SIZE + MAX_MESSSAGE];
-    uint32_t len = (uint32_t)strlen(message);
+const size_t k_max_msg = 4096;
 
-    if (len > MAX_MESSSAGE) {
-        die("To long message");
+static int32_t send_req(int fd, const std::vector<std::string> &cmd) {
+    uint32_t len = 4;
+    for (const std::string &s : cmd) {
+        len += 4 + s.size();
+    }
+    if (len > k_max_msg) {
         return -1;
     }
 
-    memcpy(buf, &len, HEADER_SIZE);
-    memcpy(&buf[4], message, len);
-
-    int err;
-    err = write_full(fd, buf, len + HEADER_SIZE);
-    if (err) {
-        return -1;
+    char wbuf[4 + k_max_msg];
+    memcpy(&wbuf[0], &len, 4); // assume little endian
+    uint32_t n = cmd.size();
+    memcpy(&wbuf[4], &n, 4);
+    size_t cur = 8;
+    for (const std::string &s : cmd) {
+        uint32_t p = (uint32_t)s.size();
+        memcpy(&wbuf[cur], &p, 4);
+        memcpy(&wbuf[cur + 4], s.data(), s.size());
+        cur += 4 + s.size();
     }
+    return write_all(fd, wbuf, 4 + len);
+}
 
-    // reading the server response
-
-    char rbuf[HEADER_SIZE + MAX_MESSSAGE];
-    err = read_full(fd, rbuf, HEADER_SIZE);
+static int32_t read_res(int fd) {
+    // 4 bytes header
+    char rbuf[4 + k_max_msg];
+    errno = 0;
+    int32_t err = read_full(fd, rbuf, 4);
     if (err) {
-        msg(errno == 0 ? "EOF" : "read() error");
+        if (errno == 0) {
+            msg("EOF");
+        } else {
+            msg("read() error");
+        }
         return err;
     }
 
-    // copy header
-    memcpy(&len, rbuf, HEADER_SIZE);
-    if (len > MAX_MESSSAGE) {
-        die("To much data can't fucking handle.");
+    uint32_t len = 0;
+    memcpy(&len, rbuf, 4); // assume little endian
+    if (len > k_max_msg) {
+        msg("too long");
         return -1;
     }
 
-    err = read_full(fd, &rbuf[HEADER_SIZE], len);
+    // reply body
+    err = read_full(fd, &rbuf[4], len);
     if (err) {
-        die("Can't read the body");
-        return -1;
+        msg("read() error");
+        return err;
     }
 
-    // succesfully reads bytes
-    printf("server says: %.*s\n", len, &rbuf[4]);
+    // print the result
+    uint32_t rescode = 0;
+    if (len < 4) {
+        msg("bad response");
+        return -1;
+    }
+    memcpy(&rescode, &rbuf[4], 4);
+    printf("server says: [%u] %.*s\n", rescode, len - 4, &rbuf[8]);
     return 0;
 }
 
-int main() {
+int main(int argc, char **argv) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-
     if (fd < 0) {
         die("socket()");
     }
-    struct sockaddr_in address;
 
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    address.sin_port = htons(PORT);
-
-    int rv = connect(fd, (const struct sockaddr *)&address, sizeof(address));
+    struct sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = ntohs(1234);
+    addr.sin_addr.s_addr = ntohl(INADDR_LOOPBACK); // 127.0.0.1
+    int rv = connect(fd, (const struct sockaddr *)&addr, sizeof(addr));
     if (rv) {
         die("connect");
     }
 
-    int32_t err;
-    char buf[1024];
-    while (true) {
-        fgets(buf, sizeof(buf), stdin);
-
-        err = query(fd, buf);
-        if (err) {
-            goto LCLOSE;
-        }
+    std::vector<std::string> cmd;
+    for (int i = 1; i < argc; ++i) {
+        cmd.push_back(argv[i]);
+    }
+    int32_t err = send_req(fd, cmd);
+    if (err) {
+        goto L_DONE;
+    }
+    err = read_res(fd);
+    if (err) {
+        goto L_DONE;
     }
 
-LCLOSE:
+L_DONE:
     close(fd);
-    die("query()");
-
     return 0;
 }
