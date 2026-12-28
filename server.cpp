@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
+#include <list>
 #include <map>
 #include <netinet/in.h>
 #include <poll.h>
@@ -24,11 +25,76 @@
 #define MAX_MESSAGE 1024
 #define HEADER_SIZE 4
 
+// hashmap
+#define N 10
+
 enum {
     RES_OK = 0,
     RES_ERR = 1,
     RES_NX = 2, // key not found
 };
+
+// Stolen from: http://www.cse.yorku.ca/~oz/hash.html
+unsigned long hash(unsigned char *str) {
+    unsigned long hash = 5381;
+    int c;
+
+    while ((c = *str++))
+        hash = ((hash << 5) + hash) + c; /* hash * 33 + c */
+
+    return hash;
+}
+
+struct HNode {
+    struct HNode *next;
+    uint64_t hcode = 0; /* hash value */
+};
+
+/* https://paulcavallaro.com/blog/common-systems-programming-optimizations-tricks */
+struct HTable {
+    HNode **table; /* array of linked list */
+    uint64_t mask; /* study above link */
+    size_t size;   /* size of the hash table */
+};
+
+void h_init(HTable *h_tab, size_t n) {
+    assert(n > 0 && (((n - 1) & n) == 0)); /* size should be power of 2 */
+
+    h_tab->table = (struct HNode **)calloc(
+        n, sizeof(struct HNode *)); /* malloc will give 0(n) since we need 0 allocated memory */
+    h_tab->mask = n - 1;
+    h_tab->size = n;
+}
+
+void h_insert(HTable *h_tab, HNode *node) {
+    size_t pos = node->hcode & h_tab->mask; /* Anding is cheaper than modulo */
+    HNode *next = h_tab->table[pos];
+    h_tab->table[pos] = node;
+    node->next = next;
+    h_tab->size++;
+}
+
+HNode **h_lookup(HTable *h_table, HNode *key, bool (*eq)(HNode *, HNode *)) {
+    if (!h_table->table) {
+        return NULL;
+    }
+
+    size_t pos = key->hcode & h_table->mask;
+    HNode **from = &h_table->table[pos];
+    for (HNode *cur; (cur = *from) != NULL; from = &cur->next) {
+        if (cur->hcode == key->hcode && eq(cur, key)) {
+            return from;
+        }
+    }
+    return NULL;
+}
+
+HNode *h_detach(HTable *h_table, HNode **from) {
+    HNode *node = *from; /* node meant to be deleted */
+    *from = node->next;  /* updating the parent next pointer */
+    h_table->size--;
+    return node;
+}
 
 struct Conn {
     int fd = -1;
@@ -57,8 +123,7 @@ void die(const char *func) {
 }
 
 // append to the back
-static void buf_append(std::vector<uint8_t> &buf, const uint8_t *data,
-                       size_t len) {
+static void buf_append(std::vector<uint8_t> &buf, const uint8_t *data, size_t len) {
     buf.insert(buf.end(), data, data + len);
 }
 
@@ -67,9 +132,7 @@ static void buf_consume(std::vector<uint8_t> &buf, size_t n) {
     buf.erase(buf.begin(), buf.begin() + n);
 }
 
-static void fd_set_nb(int fd) {
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-}
+static void fd_set_nb(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK); }
 
 static Conn *handle_accept(int fd) {
     struct sockaddr_in client_addr = {};
@@ -98,8 +161,7 @@ bool read32_u(uint32_t &n, uint8_t *&buf, uint8_t *end) {
     return true;
 }
 
-bool read_str(std::vector<std::string> &out, uint8_t *end, uint8_t *&buf,
-              size_t len) {
+bool read_str(std::vector<std::string> &out, uint8_t *end, uint8_t *&buf, size_t len) {
     if (buf + len > end) {
         return false;
     }
@@ -122,7 +184,7 @@ static void do_request(std::vector<std::string> &cmd, Response &out) {
         const std::string &val = it->second;
         out.data.assign(val.begin(), val.end());
     } else if (cmd.size() == 3 && cmd[0] == "set") {
-        g_data[cmd[1]].swap(cmd[2]);
+        // insert(cmd[1], cmd[2]);
     } else if (cmd.size() == 2 && cmd[0] == "del") {
         g_data.erase(cmd[1]);
     } else {
@@ -138,8 +200,7 @@ static void generate_res(Response &res, std::vector<uint8_t> &out) {
     buf_append(out, res.data.data(), res.data.size());
 }
 
-bool parse_req(uint8_t *request, std::vector<std::string> &out,
-               const size_t &size) {
+bool parse_req(uint8_t *request, std::vector<std::string> &out, const size_t &size) {
     // extract that number of string from the request
     uint8_t *end = request + size;
     uint8_t *data = request;
@@ -281,8 +342,7 @@ int main() {
     }
 
     printf("Binding the socket to port\n");
-    if (bind(fd, reinterpret_cast<struct sockaddr *>(&address),
-             sizeof(address)) < 0) {
+    if (bind(fd, reinterpret_cast<struct sockaddr *>(&address), sizeof(address)) < 0) {
         die("bind");
     }
 
@@ -293,6 +353,9 @@ int main() {
     printf("Server listening on port %d\n", PORT);
     std::vector<Conn *> fd2conn;
     std::vector<struct pollfd> poll_args;
+
+    h_map.map.assign(N, nullptr);
+    h_map.load_factor = N;
 
     printf("Starting the event loop\n");
     // Main thread accepts connections and queues them.

@@ -124,20 +124,27 @@ int main(int argc, char **argv) {
         die("connect");
     }
 
-    std::vector<std::string> cmd;
-    for (int i = 1; i < argc; ++i) {
-        cmd.push_back(argv[i]);
-    }
-    int32_t err = send_req(fd, cmd);
+    std::vector<std::string> cmd1 = {"set", "Tejas", "Sharma"};
+    // for (int i = 1; i < argc; ++i) {
+    //     cmd.push_back(argv[i]);
+    // }
+    int32_t err = send_req(fd, cmd1);
     if (err) {
-        goto L_DONE;
+        close(fd);
     }
     err = read_res(fd);
     if (err) {
-        goto L_DONE;
+        close(fd);
     }
 
-L_DONE:
-    close(fd);
+    std::vector<std::string> cmd2 = {"set", "Tejas", "Singh"};
+    int32_t err2 = send_req(fd, cmd2);
+    if (err2) {
+        close(fd);
+    }
+    err = read_res(fd);
+    if (err) {
+        close(fd);
+    }
     return 0;
 }
